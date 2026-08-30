@@ -3,6 +3,7 @@
 #include <linux/acpi.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/dmi.h>
 #include <linux/fs.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -15,6 +16,22 @@
 
 extern int ec_read(u8 addr, u8 *val);
 extern int ec_write(u8 addr, u8 val);
+
+static bool force;
+module_param(force, bool, 0444);
+MODULE_PARM_DESC(force, "Load even if the board is not recognised (dangerous)");
+
+/*
+ * Every register address in this driver is specific to the Sixunited AXB35-02
+ * board. The same addresses mean something else entirely on other hardware, and
+ * the driver writes to some of them at load and unload time, so refuse to bind
+ * unless the board is known.
+ */
+static const struct dmi_system_id ec_su_axb35_dmi_table[] = {
+    { .matches = { DMI_MATCH(DMI_BOARD_NAME, "AXB35-02") } },
+    {}
+};
+MODULE_DEVICE_TABLE(dmi, ec_su_axb35_dmi_table);
 
 enum fan_mode { AUTO, FIXED, CURVE };
 
@@ -531,6 +548,16 @@ static int __init ec_su_axb35_init(void)
 {
     int i;
     int ret;
+
+    if (!dmi_check_system(ec_su_axb35_dmi_table)) {
+        if (!force) {
+            pr_info("ec_su_axb35: board '%s' is not a Sixunited AXB35-02, not loading\n",
+                    dmi_get_system_info(DMI_BOARD_NAME) ?: "unknown");
+            return -ENODEV;
+        }
+        pr_warn("ec_su_axb35: unrecognised board, loading anyway because force=1\n");
+        add_taint(TAINT_CRAP, LOCKDEP_STILL_OK);
+    }
 
     ret = alloc_chrdev_region(&ec_su_axb35_dev, 0, ARRAY_SIZE(ec_fans) + 2,
                               "ec_su_axb35");
