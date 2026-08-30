@@ -10,6 +10,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/platform_profile.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/workqueue.h>
@@ -54,10 +55,20 @@ struct ec_temp {
     struct device *dev;
 };
 
+/* Values of the APU power mode register, also written by the front-panel
+ * button. The button cycles quiet -> balanced -> performance in hardware
+ * without notifying the OS, so the register has to be polled.
+ */
+#define EC_POWER_MODE_BALANCED    0x00
+#define EC_POWER_MODE_PERFORMANCE 0x01
+#define EC_POWER_MODE_QUIET       0x02
+
 struct ec_apu {
     const char    *name;
     u8             power_mode_reg;
+    u8             last_power_mode;
     struct device *dev;
+    struct device *ppdev;
 };
 
 static struct class *ec_class;
@@ -514,13 +525,13 @@ static ssize_t apu_power_mode_show(struct device           *dev,
         return ret;
 
     switch (val) {
-    case 0x00:
+    case EC_POWER_MODE_BALANCED:
         mode = "balanced";
         break;
-    case 0x01:
+    case EC_POWER_MODE_PERFORMANCE:
         mode = "performance";
         break;
-    case 0x02:
+    case EC_POWER_MODE_QUIET:
         mode = "quiet";
         break;
     default:
@@ -539,11 +550,11 @@ static ssize_t apu_power_mode_store(struct device           *dev,
     int            ret;
 
     if (sysfs_streq(buf, "balanced")) {
-        val = 0x00;
+        val = EC_POWER_MODE_BALANCED;
     } else if (sysfs_streq(buf, "performance")) {
-        val = 0x01;
+        val = EC_POWER_MODE_PERFORMANCE;
     } else if (sysfs_streq(buf, "quiet")) {
-        val = 0x02;
+        val = EC_POWER_MODE_QUIET;
     } else {
         return -EINVAL;
     }
@@ -558,12 +569,96 @@ static ssize_t apu_power_mode_store(struct device           *dev,
 static struct device_attribute dev_attr_apu_power_mode =
     __ATTR(power_mode, 0644, apu_power_mode_show, apu_power_mode_store);
 
+static int ec_apu_profile_probe(void *drvdata, unsigned long *choices)
+{
+    set_bit(PLATFORM_PROFILE_QUIET, choices);
+    set_bit(PLATFORM_PROFILE_BALANCED, choices);
+    set_bit(PLATFORM_PROFILE_PERFORMANCE, choices);
+
+    return 0;
+}
+
+static int ec_apu_profile_get(struct device                *dev,
+                              enum platform_profile_option *profile)
+{
+    struct ec_apu *apu = dev_get_drvdata(dev);
+    u8             val;
+    int            ret;
+
+    ret = ec_read(apu->power_mode_reg, &val);
+    if (ret)
+        return ret;
+
+    switch (val) {
+    case EC_POWER_MODE_QUIET:
+        *profile = PLATFORM_PROFILE_QUIET;
+        break;
+    case EC_POWER_MODE_BALANCED:
+        *profile = PLATFORM_PROFILE_BALANCED;
+        break;
+    case EC_POWER_MODE_PERFORMANCE:
+        *profile = PLATFORM_PROFILE_PERFORMANCE;
+        break;
+    default:
+        return -EINVAL;
+    }
+
+    return 0;
+}
+
+static int ec_apu_profile_set(struct device               *dev,
+                              enum platform_profile_option profile)
+{
+    struct ec_apu *apu = dev_get_drvdata(dev);
+    u8             val;
+    int            ret;
+
+    switch (profile) {
+    case PLATFORM_PROFILE_QUIET:
+        val = EC_POWER_MODE_QUIET;
+        break;
+    case PLATFORM_PROFILE_BALANCED:
+        val = EC_POWER_MODE_BALANCED;
+        break;
+    case PLATFORM_PROFILE_PERFORMANCE:
+        val = EC_POWER_MODE_PERFORMANCE;
+        break;
+    default:
+        return -EOPNOTSUPP;
+    }
+
+    ret = ec_write(apu->power_mode_reg, val);
+    if (ret)
+        return ret;
+
+    apu->last_power_mode = val;
+
+    return 0;
+}
+
+static const struct platform_profile_ops ec_apu_profile_ops = {
+    .probe       = ec_apu_profile_probe,
+    .profile_get = ec_apu_profile_get,
+    .profile_set = ec_apu_profile_set,
+};
+
 static struct delayed_work ec_update_work;
 
 static void ec_update_worker(struct work_struct *work)
 {
     u8  temp;
+    u8  power_mode;
     int i;
+
+    /* The front-panel button changes the power mode in hardware without
+     * raising any event, so poll the register and let userspace know when it
+     * moved under us.
+     */
+    if (ec_apu.ppdev && !ec_read(ec_apu.power_mode_reg, &power_mode) &&
+        power_mode != ec_apu.last_power_mode) {
+        ec_apu.last_power_mode = power_mode;
+        platform_profile_notify(ec_apu.ppdev);
+    }
 
     if (ec_read(ec_temp.reg, &temp)) {
         pr_warn_ratelimited("ec_su_axb35: failed to read temperature\n");
@@ -672,6 +767,17 @@ static int __init ec_su_axb35_init(void)
     if (!IS_ERR(ec_apu.dev)) {
         dev_set_drvdata(ec_apu.dev, &ec_apu);
         device_create_file(ec_apu.dev, &dev_attr_apu_power_mode);
+
+        if (ec_read(ec_apu.power_mode_reg, &ec_apu.last_power_mode))
+            ec_apu.last_power_mode = EC_POWER_MODE_BALANCED;
+
+        ec_apu.ppdev = platform_profile_register(ec_apu.dev, "ec_su_axb35",
+                                                 &ec_apu, &ec_apu_profile_ops);
+        if (IS_ERR(ec_apu.ppdev)) {
+            pr_warn("ec_su_axb35: failed to register platform profile: %ld\n",
+                    PTR_ERR(ec_apu.ppdev));
+            ec_apu.ppdev = NULL;
+        }
     }
 
     INIT_DELAYED_WORK(&ec_update_work, ec_update_worker);
@@ -729,6 +835,9 @@ static void __exit ec_su_axb35_exit(void)
         device_destroy(ec_class,
                        MKDEV(MAJOR(ec_su_axb35_dev), ARRAY_SIZE(ec_fans)));
     }
+
+    if (ec_apu.ppdev)
+        platform_profile_remove(ec_apu.ppdev);
 
     if (!IS_ERR(ec_apu.dev)) {
         device_remove_file(ec_apu.dev, &dev_attr_apu_power_mode);
